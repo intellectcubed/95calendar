@@ -4,7 +4,9 @@ Calendar Commands
 Processes command requests to modify schedules in Google Sheets.
 """
 
+import json
 import os
+import re
 from datetime import datetime, time, timedelta
 from typing import Dict, List, Optional
 from src.models.calendar_models import Squad, ShiftSegment, Shift, DaySchedule
@@ -188,6 +190,251 @@ class CalendarCommands:
         }
     
 
+    def _month_tab_name(self, month_str: str):
+        """Parse a YYYYMM string and return (year, month, tab_name)."""
+        date_obj = datetime.strptime(month_str, '%Y%m')
+        tab_name = f"{calendar.month_name[date_obj.month]} {date_obj.year}"
+        if self.testing:
+            tab_name += " Testing"
+        return date_obj.year, date_obj.month, tab_name
+    
+    def get_month(self, month_str: str) -> Dict:
+        """
+        Get every day of a month using a single read of the sheet.
+        
+        Args:
+            month_str: Month in YYYYMM format (e.g., "202611")
+            
+        Returns:
+            Dictionary with success status and a list of DaySchedule dicts ordered by day
+        """
+        try:
+            _, _, tab_name = self._month_tab_name(month_str)
+        except ValueError:
+            return {'success': False, 'error': 'month must be in YYYYMM format'}
+        
+        schedules = self.sheets_master.get_month(self.spreadsheet_id, tab_name)
+        if schedules is None:
+            return {'success': False, 'error': 'Could not retrieve month schedule'}
+        
+        return {
+            'success': True,
+            'action': 'get_schedule_month',
+            'month': month_str,
+            'days': [schedules[day].to_dict() for day in sorted(schedules)]
+        }
+    
+    def _tab_year_month(self, tab_name: str):
+        """Return (year, month) for a tab name containing 'Month YYYY' (e.g. 'Prod September 2026')."""
+        match = re.search(r'(' + '|'.join(calendar.month_name[1:]) + r')\s+(\d{4})', tab_name)
+        if not match:
+            raise ValueError(f"Tab name '{tab_name}' must contain 'Month YYYY' (e.g. 'September 2026')")
+        return int(match.group(2)), list(calendar.month_name).index(match.group(1))
+    
+    def set_month(self, month_str: str, day_schedules: List[DaySchedule], commands_description: Optional[str] = None) -> Dict:
+        """
+        Write many days of a month in one batched sheet update, with a single backup
+        snapshot of the whole month taken first.
+        
+        Args:
+            month_str: Month in YYYYMM format (e.g., "202611")
+            day_schedules: DaySchedules to write. Each schedule's day string
+                (e.g., "Monday 2026-11-03") decides which day it is written to.
+                Days not included are left untouched.
+            commands_description: Optional description for the audit trail
+            
+        Returns:
+            Dictionary with result status and changeId
+        """
+        try:
+            year, month, tab_name = self._month_tab_name(month_str)
+        except ValueError:
+            return {'success': False, 'error': 'month must be in YYYYMM format'}
+        
+        # Work out which day of the month each schedule belongs to
+        by_day = {}
+        for day_schedule in day_schedules:
+            parts = day_schedule.day.split()
+            try:
+                date_obj = datetime.strptime(parts[1], '%Y-%m-%d')
+            except (IndexError, ValueError):
+                return {'success': False, 'error': f"Invalid day '{day_schedule.day}', expected e.g. 'Monday 2026-11-03'"}
+            if (date_obj.year, date_obj.month) != (year, month):
+                return {'success': False, 'error': f"Day '{day_schedule.day}' is not in month {month_str}"}
+            if date_obj.day in by_day:
+                return {'success': False, 'error': f"Duplicate day '{day_schedule.day}'"}
+            by_day[date_obj.day] = day_schedule
+        
+        if not by_day:
+            return {'success': False, 'error': 'days must contain at least one DaySchedule'}
+        
+        result = self._apply_days(tab_name, month_str, by_day, commands_description)
+        result['action'] = 'apply_month'
+        result['month'] = month_str
+        return result
+    
+    def _apply_days(self, tab_name: str, month_str: str, by_day: Dict[int, DaySchedule], commands_description: Optional[str] = None) -> Dict:
+        """
+        Back up the whole month on tab_name, then write the given days to it in one batched update.
+        
+        Args:
+            tab_name: Tab to write to
+            month_str: Month in YYYYMM format, used for the backup record
+            by_day: Dict mapping day of month to DaySchedule
+            commands_description: Optional description for the audit trail
+        """
+        # Snapshot the whole month before overwriting (skipped in live_test mode)
+        backup_id = None
+        if not self.live_test:
+            current = self.sheets_master.get_month(self.spreadsheet_id, tab_name)
+            if current is None:
+                return {'success': False, 'error': f"Could not read tab '{tab_name}' for backup"}
+            snapshot = json.dumps({
+                'type': 'month',
+                'month': month_str,
+                'days': [current[day].to_dict() for day in sorted(current)]
+            })
+            # The snapshot table's day column is a DATE, so the month is stored on its first day
+            backup_id = self.backup_manager.save_grid(
+                day=f"{month_str}01",
+                day_json=snapshot,
+                description=f"set_month {month_str} ({len(by_day)} days)",
+                command=commands_description or f"action=apply_month&month={month_str}"
+            )
+        
+        success = self.sheets_master.put_month(self.spreadsheet_id, tab_name, by_day)
+        
+        return {
+            'success': success,
+            'changeId': backup_id,
+            'daysWritten': len(by_day) if success else 0
+        }
+    
+    def _read_tabs(self, from_tab: str, to_tab: str, day: Optional[int]):
+        """
+        Validate two tabs of the same month and read the requested day (or the whole month) from each.
+        
+        Returns:
+            (year, month, from_schedules, to_schedules) where the schedules are dicts of
+            day -> DaySchedule limited to the requested day, or an error dict
+        """
+        try:
+            from_year, from_month = self._tab_year_month(from_tab)
+            to_year, to_month = self._tab_year_month(to_tab)
+        except ValueError as e:
+            return {'success': False, 'error': str(e)}
+        
+        if (from_year, from_month) != (to_year, to_month):
+            return {'success': False, 'error': f"Tabs must be the same month: '{from_tab}' is {from_month}/{from_year}, '{to_tab}' is {to_month}/{to_year}"}
+        
+        if day is not None and not 1 <= day <= calendar.monthrange(to_year, to_month)[1]:
+            return {'success': False, 'error': f"day {day} is not in {calendar.month_name[to_month]} {to_year}"}
+        
+        from_schedules = self.sheets_master.get_month(self.spreadsheet_id, from_tab)
+        if from_schedules is None:
+            return {'success': False, 'error': f"Could not read tab '{from_tab}'"}
+        to_schedules = self.sheets_master.get_month(self.spreadsheet_id, to_tab)
+        if to_schedules is None:
+            return {'success': False, 'error': f"Could not read tab '{to_tab}'"}
+        
+        if day is not None:
+            from_schedules = {day: from_schedules[day]}
+            to_schedules = {day: to_schedules[day]}
+        return to_year, to_month, from_schedules, to_schedules
+    
+    def copy_month(self, from_tab: str, to_tab: str, day: Optional[int] = None) -> Dict:
+        """
+        Copy one day, or a whole month, from one tab to another, overwriting the destination.
+        Both tabs must be the same month and year. A backup of the destination month is saved first.
+        
+        Args:
+            from_tab: Source tab name (e.g., "Prod September 2026")
+            to_tab: Destination tab name (e.g., "September 2026")
+            day: Day of month to copy; the whole month if omitted
+            
+        Returns:
+            Dictionary with result status, changeId and number of days written
+        """
+        read = self._read_tabs(from_tab, to_tab, day)
+        if isinstance(read, dict):
+            return read
+        year, month, from_schedules, _ = read
+        
+        description = f"action=copy_month&from_tab={from_tab}&to_tab={to_tab}" + (f"&day={day}" if day else "")
+        result = self._apply_days(to_tab, f"{year}{month:02d}", from_schedules, description)
+        result.update({'action': 'copy_month', 'from_tab': from_tab, 'to_tab': to_tab, 'day': day})
+        return result
+    
+    @staticmethod
+    def _shift_key(shift) -> tuple:
+        return (shift.start_time.strftime('%H:%M'), shift.end_time.strftime('%H:%M'))
+    
+    @staticmethod
+    def _shift_signature(shift) -> str:
+        """Order-insensitive description of a shift's tango and squads, for comparison."""
+        squads = sorted(
+            [squad.id, squad.active, sorted(squad.territories)]
+            for segment in shift.segments for squad in segment.squads
+        )
+        return json.dumps([shift.tango, squads])
+    
+    def _diff_day(self, original: DaySchedule, modified: DaySchedule):
+        """Return (original_shifts, modified_shifts) holding only the shifts that differ, as dicts."""
+        def group(day_schedule):
+            grouped = {}
+            for shift in day_schedule.shifts:
+                grouped.setdefault(self._shift_key(shift), []).append(shift)
+            return grouped
+        
+        original_by_key, modified_by_key = group(original), group(modified)
+        original_diff, modified_diff = [], []
+        for key in sorted(set(original_by_key) | set(modified_by_key)):
+            left, right = original_by_key.get(key, []), modified_by_key.get(key, [])
+            if sorted(map(self._shift_signature, left)) != sorted(map(self._shift_signature, right)):
+                original_diff.extend(shift.to_dict() for shift in left)
+                modified_diff.extend(shift.to_dict() for shift in right)
+        return original_diff, modified_diff
+    
+    def compare_month(self, from_tab: str, to_tab: str, day: Optional[int] = None) -> Dict:
+        """
+        Compare one day, or a whole month, between two tabs using one read per tab.
+        Shift order is ignored. Only the differences are reported.
+        
+        Args:
+            from_tab: Original tab name (e.g., "Prod September 2026")
+            to_tab: Modified tab name (e.g., "September 2026")
+            day: Day of month to compare; the whole month if omitted
+            
+        Returns:
+            Dictionary with a list of differences, each holding the day plus the
+            original (from_tab) and modified (to_tab) shifts that differ
+        """
+        read = self._read_tabs(from_tab, to_tab, day)
+        if isinstance(read, dict):
+            return read
+        _, _, from_schedules, to_schedules = read
+        
+        differences = []
+        for d in sorted(from_schedules):
+            original_diff, modified_diff = self._diff_day(from_schedules[d], to_schedules[d])
+            if original_diff or modified_diff:
+                differences.append({
+                    'day': from_schedules[d].day.split()[1],
+                    'original': original_diff,
+                    'modified': modified_diff
+                })
+        
+        return {
+            'success': True,
+            'action': 'compare_month',
+            'from_tab': from_tab,
+            'to_tab': to_tab,
+            'day': day,
+            'identical': not differences,
+            'differenceCount': len(differences),
+            'differences': differences
+        }
+    
     def _parse_time(self, time_str: str) -> time:
         """Parse time string in HHMM format."""
         if len(time_str) == 3:

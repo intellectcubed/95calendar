@@ -174,6 +174,155 @@ Apply an externally provided `DaySchedule` directly to the calendar. Creates a b
 
 ---
 
+### GET `/calendar/month/{calendar_month}`
+
+Return every day of a month. The whole month is read from Google Sheets with a **single API call**, so it is not affected by per-day rate limiting.
+
+**Path Parameters**
+
+| Parameter        | Type   | Description |
+|------------------|--------|-------------|
+| `calendar_month` | string | Month in `YYYYMM` format (e.g. `202611`) |
+
+**Response — success**
+```json
+{
+  "success": true,
+  "action": "get_schedule_month",
+  "month": "202611",
+  "days": [
+    { "day": "Sunday 2026-11-01", "shifts": [ ... ] },
+    { "day": "Monday 2026-11-02", "shifts": [ ... ] }
+  ]
+}
+```
+
+`days` has one `DaySchedule` object per calendar day, in order. Days with nothing on the sheet come back with an empty `shifts` list. Unlike `get_schedule_day`, each day is a JSON object, not a JSON string.
+
+---
+
+### POST `/calendar/month/{calendar_month}/apply`
+
+Write `DaySchedule`s for a month using batched Google Sheets updates. The number of Google API calls is constant (one read, one batched write, one batched formatting update) no matter how many days are sent.
+
+Each day is placed by the date in its `day` field (e.g. `"Monday 2026-11-03"`), which must fall inside `calendar_month`. Days that are not included are left untouched, so you can send the whole month or just the days you changed. The round trip is simple: send back what `GET /calendar/month/{calendar_month}` returned, with your edits.
+
+A single backup snapshot of the **whole month** is saved before writing.
+
+**Path Parameters**
+
+| Parameter        | Type   | Description |
+|------------------|--------|-------------|
+| `calendar_month` | string | Month in `YYYYMM` format |
+
+**Request Body**
+```json
+{
+  "days": [
+    { "day": "Sunday 2026-11-01", "shifts": [ ... ] }
+  ],
+  "commands": "bulk schedule import"
+}
+```
+
+| Field      | Type   | Required | Description |
+|------------|--------|----------|-------------|
+| `days`     | array  | yes      | `DaySchedule` objects (see Data Models) |
+| `commands` | string | no       | Free-text description for the audit trail |
+
+**Response — success**
+```json
+{
+  "success": true,
+  "changeId": "<uuid>",
+  "action": "apply_month",
+  "month": "202611",
+  "daysWritten": 30
+}
+```
+
+**Response — error**
+```json
+{
+  "success": false,
+  "error": "Day 'Tuesday 2026-12-01' is not in month 202611"
+}
+```
+
+**Notes**
+- Month backups are stored in `day_snapshots` on the first day of the month, because that column is a `DATE`. `list_backups` for the 1st of the month will therefore also list them, and the per-day `rollback` action cannot restore them (the snapshot contains the whole month). The snapshot's `csv_data` holds `{"type": "month", "month": "...", "days": [...]}`, the same `days` shape the endpoints use.
+
+---
+
+### POST `/calendar/copy-month?from_tab=&to_tab=&day=`
+
+Copy one day, or a whole month, from one tab to another in the same spreadsheet, **overwriting the destination**. A whole month uses the bulk read/write, so the Google API call count does not depend on the number of days. A backup snapshot of the destination month is saved first (see the month backup notes above).
+
+| Query parameter | Type    | Required | Description |
+|-----------------|---------|----------|-------------|
+| `from_tab`      | string  | yes      | Source tab, e.g. `Prod September 2026` |
+| `to_tab`        | string  | yes      | Destination tab, e.g. `September 2026` |
+| `day`           | integer | no       | Day of month to copy. The whole month if omitted |
+| `confirm`       | boolean | prod only | Must be `true` when the instance runs in production |
+
+Tab names only need to contain `Month YYYY`; any other words (such as the `Prod` prefix) are ignored. Both tabs must be the same month and year.
+
+**Response — success**
+```json
+{
+  "success": true,
+  "changeId": "<uuid>",
+  "action": "copy_month",
+  "from_tab": "Prod September 2026",
+  "to_tab": "September 2026",
+  "day": null,
+  "daysWritten": 30
+}
+```
+
+---
+
+### GET `/calendar/compare-month?from_tab=&to_tab=&day=`
+
+Compare one day, or a whole month, between two tabs using one read per tab. Same parameters as `copy-month` (without `confirm`). `from_tab` is the original and `to_tab` is the modified one. Shifts are compared by start/end time, tango, and each squad's id, active flag and territories; the order of shifts and territories is ignored. Only the differences are returned.
+
+**Response**
+```json
+{
+  "success": true,
+  "action": "compare_month",
+  "from_tab": "Prod September 2026",
+  "to_tab": "September 2026",
+  "day": null,
+  "identical": false,
+  "differenceCount": 1,
+  "differences": [
+    {
+      "day": "2026-09-02",
+      "original": [ { "name": "Night Shift", "start_time": "18:00", "end_time": "06:00", "segments": [ ... ], "tango": 42 } ],
+      "modified": []
+    }
+  ]
+}
+```
+
+For each differing day, `original` and `modified` hold only the shifts that differ. A shift that exists on one side only appears on that side alone.
+
+---
+
+### Testing script
+
+[`scripts/calendar_test.py`](../scripts/calendar_test.py) wraps both endpoints:
+
+```bash
+python scripts/calendar_test.py copy    --from-tab "Prod September 2026" --to-tab "September 2026" [--day 10]
+python scripts/calendar_test.py compare --from-tab "Prod September 2026" --to-tab "September 2026" [--day 10]
+```
+
+`--environment [prod|devo]` selects the instance (devo is port 7007, prod is port 8007) and defaults to `devo`. `copy` on `prod` requires `--yes`. `compare` exits with code 1 when there are differences, and `copy` exits with 1 on failure, so both can be used in test runs.
+
+---
+
 ## Actions
 
 | Action                    | Params required                                 | Writes | Description |

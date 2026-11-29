@@ -647,6 +647,235 @@ class GoogleSheetsMaster:
             print(f"An error occurred: {err}")
             return False
     
+    # Month grid layout: each day is a 10-row x 4-column block. Weeks are stacked every
+    # 10 rows starting at row 6, and days run Sunday-Saturday from column B in 4-column steps.
+    MONTH_FIRST_ROW = 6
+    MONTH_FIRST_COL = 2  # B
+    DAY_ROWS = 10
+    DAY_COLS = 4
+    
+    @staticmethod
+    def _col_letter(n: int) -> str:
+        """Convert a 1-indexed column number to its letter (1=A, 2=B, 27=AA)."""
+        result = ""
+        while n > 0:
+            n -= 1
+            result = chr(65 + (n % 26)) + result
+            n //= 26
+        return result
+    
+    def _month_from_tab(self, tab_name: str):
+        """
+        Return (year, month) for a tab name containing "Month YYYY" (January 2026 in live_test mode).
+        Other words around it are ignored, e.g. "Prod September 2026" or "September 2026 Testing".
+        """
+        import calendar as cal
+        import re
+        
+        if self.live_test:
+            return 2026, 1
+        match = re.search(r'(' + '|'.join(cal.month_name[1:]) + r')\s+(\d{4})', tab_name)
+        if not match:
+            raise ValueError(f"Invalid tab name format: {tab_name}")
+        return int(match.group(2)), list(cal.month_name).index(match.group(1))
+    
+    def _day_origin(self, year: int, month: int, day: int):
+        """Return the 1-indexed (row, column) of the top-left cell of a day's block."""
+        from datetime import datetime
+        
+        first_day_of_week = (datetime(year, month, 1).weekday() + 1) % 7  # Sunday=0
+        day_of_week = (datetime(year, month, day).weekday() + 1) % 7
+        week_number = (day - 1 + first_day_of_week) // 7
+        return (self.MONTH_FIRST_ROW + week_number * self.DAY_ROWS,
+                self.MONTH_FIRST_COL + day_of_week * self.DAY_COLS)
+    
+    def get_month(self, spreadsheet_id: str, tab_name: str):
+        """
+        Retrieve every day of a month with a single read of the tab.
+        
+        Args:
+            spreadsheet_id: The ID of the Google Spreadsheet
+            tab_name: Name of the tab to read from (format: "Month Year")
+            
+        Returns:
+            Dict mapping day of month (1-31) to DaySchedule, or None on error
+        """
+        from src.services.schedule_formatter import ScheduleFormatter
+        from datetime import datetime
+        from io import StringIO
+        import calendar as cal
+        import csv as csv_module
+        
+        try:
+            actual_tab_name = self._get_tab_name(tab_name)
+            year, month = self._month_from_tab(tab_name)
+            days_in_month = cal.monthrange(year, month)[1]
+            
+            # One rectangle covers every week of the month
+            last_day_row, _ = self._day_origin(year, month, days_in_month)
+            last_row = last_day_row + self.DAY_ROWS - 1
+            first_col = self._col_letter(self.MONTH_FIRST_COL)
+            last_col = self._col_letter(self.MONTH_FIRST_COL + 7 * self.DAY_COLS - 1)
+            range_str = f"'{actual_tab_name}'!{first_col}{self.MONTH_FIRST_ROW}:{last_col}{last_row}"
+            
+            sheet = self.service.spreadsheets()
+            result = self._retry_with_backoff(
+                lambda: sheet.values().get(
+                    spreadsheetId=spreadsheet_id,
+                    range=range_str
+                ).execute()
+            )
+            values = result.get('values', [])
+            
+            formatter = ScheduleFormatter()
+            schedules = {}
+            for day in range(1, days_in_month + 1):
+                row, col = self._day_origin(year, month, day)
+                row_off = row - self.MONTH_FIRST_ROW
+                col_off = col - self.MONTH_FIRST_COL
+                
+                # The API trims trailing empty rows/cells, so pad each block back to 10x4
+                block = []
+                for r in range(row_off, row_off + self.DAY_ROWS):
+                    cells = values[r] if r < len(values) else []
+                    cells = list(cells[col_off:col_off + self.DAY_COLS])
+                    cells += [''] * (self.DAY_COLS - len(cells))
+                    block.append(cells)
+                
+                output = StringIO()
+                csv_module.writer(output).writerows(block)
+                date_obj = datetime(year, month, day)
+                day_name = f"{date_obj.strftime('%A')} {date_obj.strftime('%Y-%m-%d')}"
+                schedules[day] = formatter.deserialize_from_csv(output.getvalue(), day_name)
+            
+            return schedules
+            
+        except HttpError as err:
+            print(f"An error occurred: {err}")
+            return None
+    
+    def put_month(self, spreadsheet_id: str, tab_name: str, day_schedules: dict):
+        """
+        Write DaySchedules for many days of a month in one batched write, followed by
+        one batched formatting update. The number of Google API calls does not depend
+        on how many days are written.
+        
+        Args:
+            spreadsheet_id: The ID of the Google Spreadsheet
+            tab_name: Name of the tab to write to (format: "Month Year")
+            day_schedules: Dict mapping day of month (1-31) to DaySchedule. Days not
+                included are left untouched.
+            
+        Returns:
+            True if successful, False otherwise
+        """
+        from src.services.schedule_formatter import ScheduleFormatter
+        
+        try:
+            actual_tab_name = self._get_tab_name(tab_name)
+            year, month = self._month_from_tab(tab_name)
+            formatter = ScheduleFormatter()
+            
+            data = []
+            origins = []
+            for day in sorted(day_schedules):
+                row, col = self._day_origin(year, month, day)
+                day_grid = formatter.format_day(day_schedules[day])
+                data.append({
+                    'range': f"'{actual_tab_name}'!{self._col_letter(col)}{row}",
+                    'values': day_grid
+                })
+                origins.append((row, col, day_grid))
+            
+            if not data:
+                return True
+            
+            sheet = self.service.spreadsheets()
+            result = self._retry_with_backoff(
+                lambda: sheet.values().batchUpdate(
+                    spreadsheetId=spreadsheet_id,
+                    body={'valueInputOption': 'RAW', 'data': data}
+                ).execute()
+            )
+            print(f"Successfully updated {len(data)} days in '{actual_tab_name}' ({result.get('totalUpdatedCells')} cells)")
+            
+            # Colors for the whole month in a single batchUpdate
+            try:
+                sheet_id = self._get_sheet_id(spreadsheet_id, actual_tab_name)
+                requests = []
+                for row, col, day_grid in origins:
+                    requests.extend(self._no_crew_format_requests(sheet_id, row, col, day_grid))
+                self._retry_with_backoff(
+                    lambda: sheet.batchUpdate(
+                        spreadsheetId=spreadsheet_id,
+                        body={'requests': requests}
+                    ).execute()
+                )
+            except HttpError as err:
+                print(f"Warning: Could not apply formatting: {err}")
+            
+            return True
+            
+        except HttpError as err:
+            print(f"An error occurred: {err}")
+            return False
+    
+    @staticmethod
+    def _no_crew_format_requests(sheet_id: int, start_row: int, start_col_num: int, day_grid: list) -> list:
+        """
+        Build batchUpdate requests that reset a day's cells to black, hide the day number
+        in white, and color cells containing [No Crew] red.
+        
+        Args:
+            sheet_id: Numeric ID of the tab
+            start_row: Starting row number (1-indexed)
+            start_col_num: Starting column number (1-indexed, A=1, B=2, etc.)
+            day_grid: The 10x4 grid of cell values
+            
+        Returns:
+            List of repeatCell requests
+        """
+        def color_request(row_start, row_end, col_start, col_end, rgb):
+            return {
+                'repeatCell': {
+                    'range': {
+                        'sheetId': sheet_id,
+                        'startRowIndex': row_start,
+                        'endRowIndex': row_end,
+                        'startColumnIndex': col_start,
+                        'endColumnIndex': col_end
+                    },
+                    'cell': {
+                        'userEnteredFormat': {
+                            'textFormat': {
+                                'foregroundColor': {'red': rgb[0], 'green': rgb[1], 'blue': rgb[2]}
+                            }
+                        }
+                    },
+                    'fields': 'userEnteredFormat.textFormat.foregroundColor'
+                }
+            }
+        
+        row0 = start_row - 1  # 0-indexed
+        col0 = start_col_num - 1
+        
+        # Reset the whole day grid to black, then the day number (cell 0,0) to white
+        requests = [
+            color_request(row0, row0 + len(day_grid), col0, col0 + 4, (0.0, 0.0, 0.0)),
+            color_request(row0, row0 + 1, col0, col0 + 1, (1.0, 1.0, 1.0)),
+        ]
+        
+        # Red text for [No Crew] cells
+        for row_idx, row in enumerate(day_grid):
+            for col_idx, cell_value in enumerate(row):
+                if '[No Crew]' in str(cell_value):
+                    requests.append(color_request(
+                        row0 + row_idx, row0 + row_idx + 1,
+                        col0 + col_idx, col0 + col_idx + 1,
+                        (1.0, 0.0, 0.0)))
+        
+        return requests
+    
     def _format_no_crew_cells(self, spreadsheet_id: str, tab_name: str, start_row: int, start_col_num: int, day_grid: list):
         """
         Apply red text formatting to cells containing [No Crew], and reset all other cells to black.
@@ -659,91 +888,8 @@ class GoogleSheetsMaster:
             day_grid: The 10x4 grid of cell values
         """
         try:
-            requests = []
-            
-            # First, reset ALL cells in the day grid to black
             sheet_id = self._get_sheet_id(spreadsheet_id, tab_name)
-            requests.append({
-                'repeatCell': {
-                    'range': {
-                        'sheetId': sheet_id,
-                        'startRowIndex': start_row - 1,  # Convert to 0-indexed
-                        'endRowIndex': start_row - 1 + len(day_grid),
-                        'startColumnIndex': start_col_num - 1,
-                        'endColumnIndex': start_col_num - 1 + 4  # 4 columns wide
-                    },
-                    'cell': {
-                        'userEnteredFormat': {
-                            'textFormat': {
-                                'foregroundColor': {
-                                    'red': 0.0,
-                                    'green': 0.0,
-                                    'blue': 0.0
-                                }
-                            }
-                        }
-                    },
-                    'fields': 'userEnteredFormat.textFormat.foregroundColor'
-                }
-            })
-            
-            # Set cell (0,0) to white text (day number)
-            requests.append({
-                'repeatCell': {
-                    'range': {
-                        'sheetId': sheet_id,
-                        'startRowIndex': start_row - 1,  # First row (0-indexed)
-                        'endRowIndex': start_row,
-                        'startColumnIndex': start_col_num - 1,  # First column (0-indexed)
-                        'endColumnIndex': start_col_num
-                    },
-                    'cell': {
-                        'userEnteredFormat': {
-                            'textFormat': {
-                                'foregroundColor': {
-                                    'red': 1.0,
-                                    'green': 1.0,
-                                    'blue': 1.0
-                                }
-                            }
-                        }
-                    },
-                    'fields': 'userEnteredFormat.textFormat.foregroundColor'
-                }
-            })
-            
-            # Then, apply red formatting to cells with [No Crew]
-            for row_idx, row in enumerate(day_grid):
-                for col_idx, cell_value in enumerate(row):
-                    if '[No Crew]' in str(cell_value):
-                        # Calculate actual row and column in sheet
-                        sheet_row = start_row + row_idx - 1  # Convert to 0-indexed
-                        sheet_col = start_col_num + col_idx - 1  # Convert to 0-indexed
-                        
-                        # Create format request for red text
-                        requests.append({
-                            'repeatCell': {
-                                'range': {
-                                    'sheetId': sheet_id,
-                                    'startRowIndex': sheet_row,
-                                    'endRowIndex': sheet_row + 1,
-                                    'startColumnIndex': sheet_col,
-                                    'endColumnIndex': sheet_col + 1
-                                },
-                                'cell': {
-                                    'userEnteredFormat': {
-                                        'textFormat': {
-                                            'foregroundColor': {
-                                                'red': 1.0,
-                                                'green': 0.0,
-                                                'blue': 0.0
-                                            }
-                                        }
-                                    }
-                                },
-                                'fields': 'userEnteredFormat.textFormat.foregroundColor'
-                            }
-                        })
+            requests = self._no_crew_format_requests(sheet_id, start_row, start_col_num, day_grid)
             
             # Apply all formatting requests in a single batch
             if requests:

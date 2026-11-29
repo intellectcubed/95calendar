@@ -3,7 +3,7 @@ import os
 from fastapi import FastAPI, Request, Body
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 from src.services.calendar_commands import CalendarCommands
 from src.models.calendar_models import DaySchedule
 from src.config.aws_config import config
@@ -51,6 +51,11 @@ calendar = CalendarCommands(spreadsheet_id, live_test=False)
 # Request models for POST endpoints
 class ApplyScheduleRequest(BaseModel):
     DaySchedule: str  # JSON string of DaySchedule object
+    commands: Optional[str] = None  # Optional description of commands that led to this schedule
+
+
+class ApplyMonthRequest(BaseModel):
+    days: List[Dict[str, Any]]  # DaySchedule objects, as returned by GET /calendar/month/{month}
     commands: Optional[str] = None  # Optional description of commands that led to this schedule
 
 
@@ -122,6 +127,87 @@ async def apply_external_schedule(calendar_date: str, request: ApplyScheduleRequ
         )
         
         return result
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+@app.get("/calendar/month/{calendar_month}")
+async def get_month(calendar_month: str):
+    """
+    Get every day of a month using a single read of the Google Sheet.
+    
+    Args:
+        calendar_month: Month in YYYYMM format (e.g., "202611")
+        
+    Returns:
+        Result with a list of DaySchedule objects, one per day, in the same shape
+        accepted by POST /calendar/month/{calendar_month}/apply
+    """
+    try:
+        return calendar.get_month(calendar_month)
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+@app.post("/calendar/month/{calendar_month}/apply")
+async def apply_month(calendar_month: str, request: ApplyMonthRequest):
+    """
+    Write DaySchedules for a month using batched Google Sheets updates, so the number
+    of Google API calls does not depend on how many days are sent.
+    
+    Args:
+        calendar_month: Month in YYYYMM format (e.g., "202611")
+        request: Request body with a list of DaySchedule objects. Days not included
+            are left untouched. A single backup of the whole month is saved first.
+        
+    Returns:
+        Result with success status, changeId and number of days written
+    """
+    try:
+        day_schedules = [DaySchedule.from_dict(d) for d in request.days]
+        return calendar.set_month(calendar_month, day_schedules, request.commands)
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+@app.post("/calendar/copy-month")
+async def copy_month(from_tab: str, to_tab: str, day: Optional[int] = None, confirm: bool = False):
+    """
+    Copy one day, or a whole month, from one tab to another, overwriting the destination.
+    Both tabs must be the same month and year. A backup of the destination month is saved first.
+    
+    Args:
+        from_tab: Source tab name (e.g., "Prod September 2026")
+        to_tab: Destination tab name (e.g., "September 2026")
+        day: Day of month to copy. The whole month if omitted
+        confirm: Must be true when running in production, since it overwrites a production tab
+        
+    Returns:
+        Result with success status, changeId and number of days written
+    """
+    if environment == 'production' and not confirm:
+        return {"success": False, "error": "copy-month overwrites a tab; pass confirm=true to run it in production"}
+    try:
+        return calendar.copy_month(from_tab, to_tab, day)
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+@app.get("/calendar/compare-month")
+async def compare_month(from_tab: str, to_tab: str, day: Optional[int] = None):
+    """
+    Compare one day, or a whole month, between two tabs. Only differences are returned.
+    
+    Args:
+        from_tab: Original tab name (e.g., "Prod September 2026")
+        to_tab: Modified tab name (e.g., "September 2026")
+        day: Day of month to compare. The whole month if omitted
+        
+    Returns:
+        Result listing each differing day with its original (from_tab) and modified (to_tab) shifts
+    """
+    try:
+        return calendar.compare_month(from_tab, to_tab, day)
     except Exception as e:
         return {"success": False, "error": str(e)}
 
