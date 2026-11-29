@@ -7,6 +7,7 @@ from typing import Optional, Dict, Any
 from src.services.calendar_commands import CalendarCommands
 from src.models.calendar_models import DaySchedule
 from src.config.aws_config import config
+from src.api.api_key import install_api_key_check
 
 # Determine environment (defaults to 'test')
 environment = config.get('ENVIRONMENT', 'test').lower()
@@ -40,6 +41,9 @@ app.add_middleware(
     allow_methods=["*"],  # Allow all methods
     allow_headers=["*"],  # Allow all headers
 )
+
+# Every route except /health needs the X-API-Key header (see api_key.py and CALENDAR_API_KEY in .env)
+install_api_key_check(app)
 
 calendar = CalendarCommands(spreadsheet_id, live_test=False)
 
