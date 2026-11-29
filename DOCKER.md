@@ -2,6 +2,17 @@
 
 This guide explains how to run the Calendar Service as a Docker container instead of an AWS Lambda function.
 
+## Instances and Ports
+
+Docker Compose runs two separate instances of the service, each with `ENVIRONMENT` fixed in `docker-compose.yml` (it overrides the value in `.env`):
+
+| Service | Host port | Environment | Uses |
+|---------|-----------|-------------|------|
+| `calendar-test` | **7007** | `test` | `TEST_SPREADSHEET_ID`, `TEST_SUPABASE_*` |
+| `calendar-prod` | **8007** | `production` | `PROD_SPREADSHEET_ID`, `PROD_SUPABASE_*` |
+
+Clients pick an environment by choosing the port. Both containers listen on 8000 internally; only the host side of the mapping differs. The Cloudflare tunnel (`cloudflared`) points at `calendar-prod` only.
+
 ## Prerequisites
 
 - Docker installed on your system
@@ -21,7 +32,7 @@ This guide explains how to run the Calendar Service as a Docker container instea
    ```
 
    Edit `.env` and set your configuration:
-   - `ENVIRONMENT` - Set to `test` or `production`
+   - `ENVIRONMENT` - Used only when running outside Docker Compose (Compose fixes it per service)
    - `TEST_SPREADSHEET_ID` - Your test Google Sheets ID
    - `PROD_SPREADSHEET_ID` - Your production Google Sheets ID
    - `TEST_SUPABASE_URL` and `TEST_SUPABASE_KEY` - Test Supabase credentials
@@ -35,17 +46,29 @@ This guide explains how to run the Calendar Service as a Docker container instea
    cp /path/to/your/service-account.json config/credentials.json
    ```
 
-3. **Start the service**
+3. **Start the services**
    ```bash
-   docker-compose up -d
+   docker compose up -d --build
    ```
 
-4. **Check the service is running**
+   To start only one environment:
    ```bash
-   curl http://localhost:8000/health
+   docker compose up -d calendar-test
+   docker compose up -d calendar-prod
+   ```
+
+4. **Check the services are running**
+   ```bash
+   curl http://localhost:7007/health   # test
+   curl http://localhost:8007/health   # production
    ```
 
 ### Using Docker Directly
+0. **Rebuild and deploy after modifying code**
+   ```bash
+   docker compose -f docker/compose.yml up -d --build replay
+   ```
+
 
 1. **Build the image**
    ```bash
@@ -56,11 +79,14 @@ This guide explains how to run the Calendar Service as a Docker container instea
    ```bash
    docker run -d \
      --name calendar-service \
-     -p 8000:8000 \
+     -e ENVIRONMENT=test \
+     -p 7007:8000 \
      --env-file .env \
      -v $(pwd)/config/credentials.json:/app/config/credentials.json:ro \
      calendar-service
    ```
+
+   For production, use `-e ENVIRONMENT=production` and `-p 8007:8000`.
 
 ## API Endpoints
 
@@ -91,11 +117,14 @@ For development with live code reloading:
 
 1. The `docker-compose.yml` is already configured to mount the `src/` directory
 2. Make changes to your code
-3. The server will automatically reload (uvicorn auto-reload is enabled in development)
+3. Restart the container to pick up changes (the server does not auto-reload in Docker):
+   ```bash
+   docker compose restart calendar-test
+   ```
 
 To view logs:
 ```bash
-docker-compose logs -f calendar-service
+docker compose logs -f calendar-test calendar-prod
 ```
 
 ## Production Deployment
@@ -206,7 +235,7 @@ docker inspect --format='{{json .State.Health}}' calendar-service | jq
 
 Check logs:
 ```bash
-docker-compose logs calendar-service
+docker compose logs calendar-test calendar-prod
 ```
 
 ### Can't connect to Google Sheets

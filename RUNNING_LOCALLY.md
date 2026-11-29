@@ -2,6 +2,15 @@
 
 This guide explains how to run the calendar_service locally on your Mac.
 
+## Port Convention
+
+| Environment | Port | Spreadsheet / Supabase |
+|-------------|------|------------------------|
+| Test | **7007** | `TEST_*` variables |
+| Production | **8007** | `PROD_*` variables |
+
+Test and production run as separate instances, so a client switches environments by changing the port only.
+
 ## Quick Start
 
 ### Test Mode (Default - Recommended)
@@ -12,7 +21,7 @@ To run the service pointing to the **test calendar**:
 ./run_local.sh
 ```
 
-This will start the service at `http://localhost:8000` using the test Google Calendar and test Supabase instance.
+This will start the service at `http://localhost:7007` using the test Google Calendar and test Supabase instance.
 
 ### Production Mode (Use with Caution)
 
@@ -30,15 +39,17 @@ If you prefer to start the service manually:
 
 ```bash
 # Activate virtual environment (if you have one)
-source venv/bin/activate
+source .venv/bin/activate
+
+pip install -r requirements.txt
 
 # For test mode
 export ENVIRONMENT=test
-uvicorn src.api.calendar_service:app --host 0.0.0.0 --port 8000 --reload
+uvicorn src.api.calendar_service:app --host 0.0.0.0 --port 7007 --reload
 
 # For production mode
 export ENVIRONMENT=production
-uvicorn src.api.calendar_service:app --host 0.0.0.0 --port 8000 --reload
+uvicorn src.api.calendar_service:app --host 0.0.0.0 --port 8007 --reload
 ```
 
 **Note**: The run scripts automatically activate the virtual environment if it exists.
@@ -67,10 +78,10 @@ Once running, you can test the service:
 
 ```bash
 # Check health
-curl http://localhost:8000/docs
+curl http://localhost:7007/health
 
-# Test a command (example)
-curl "http://localhost:8000/?action=get_schedule_day&date=20260110&preview=true"
+# Test a command (example; use port 8007 for production)
+curl "http://localhost:7007/?action=get_schedule_day&date=20260110&preview=true"
 ```
 
 ## Prerequisites
@@ -101,8 +112,8 @@ Check that your `.env` file has all required variables. See `.env.example` for t
 
 ### Port Already in Use
 
-If port 8000 is already in use, you can specify a different port:
+If port 7007 (test) or 8007 (production) is already in use, you can specify a different port:
 
 ```bash
-uvicorn src.api.calendar_service:app --host 0.0.0.0 --port 8001 --reload
+uvicorn src.api.calendar_service:app --host 0.0.0.0 --port 7008 --reload
 ```

@@ -1,12 +1,11 @@
-version: '3.8'
-
 services:
-  calendar-service:
+  # Test instance: test spreadsheet + test Supabase, host port 7007
+  calendar-test:
     build:
       context: .
       dockerfile: Dockerfile
     ports:
-      - "8000:8000"
+      - "7007:8000"
     env_file:
       - .env
     volumes:
@@ -15,8 +14,7 @@ services:
       # Mount credentials file (required for Google Sheets access)
       - ./config/credentials.json:/app/config/credentials.json:ro
     environment:
-      # Override environment variables here if needed
-      - ENVIRONMENT=${ENVIRONMENT:-test}
+      - ENVIRONMENT=test
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
@@ -25,9 +23,34 @@ services:
       retries: 3
       start_period: 5s
 
+  # Production instance: production spreadsheet + production Supabase, host port 8007
+  calendar-prod:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8007:8000"
+    env_file:
+      - .env
+    volumes:
+      - ./src:/app/src
+      - ./config/credentials.json:/app/config/credentials.json:ro
+    environment:
+      - ENVIRONMENT=production
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  # Named Cloudflare tunnel, production only. Hostname routing is set in the Cloudflare dashboard:
+  #   calendar.collaborative-calendar.site -> http://calendar-prod:8000
+  # The tunnel token goes in .env as CLOUDFLARE_CALENDAR_TUNNEL_TOKEN.
   cloudflared:
     image: cloudflare/cloudflared:latest
-    command: tunnel --no-autoupdate --url http://calendar-service:8000
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_CALENDAR_TUNNEL_TOKEN:-}
     restart: unless-stopped
-    depends_on:
-      - calendar-service

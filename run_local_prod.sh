@@ -18,4 +18,4 @@ fi
 export ENVIRONMENT=production
 
 # Run the service using uvicorn from the src.api module
-uvicorn src.api.calendar_service:app --host 0.0.0.0 --port 8000 --reload
+uvicorn src.api.calendar_service:app --host 0.0.0.0 --port 8007 --reload
