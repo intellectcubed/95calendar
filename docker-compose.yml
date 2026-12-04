@@ -1,6 +1,8 @@
 services:
-  # Test instance: test spreadsheet + test Supabase, host port 7007
+  # Test instance: test spreadsheet + test Supabase, host port 7007.
+  # Profile "test": not started on the prod Mac. Start it there only with --profile test.
   calendar-test:
+    profiles: ["test"]
     build:
       context: .
       dockerfile: Dockerfile
